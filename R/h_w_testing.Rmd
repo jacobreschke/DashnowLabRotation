@@ -1,0 +1,240 @@
+---
+title: "GuidedDataExploration"
+author: "Jacob"
+date: "2026-12-01"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+
+library(vcfR)
+library(ggplot2)
+
+```
+
+
+```{r}
+# Load data
+vcf <- readRDS("C:/Users/jhres/Documents/GREU/Dashnow/Data/vcf.rds")
+
+
+# holds the fields shared by all samples at each variant
+fixed <- vcf@fix
+
+locus_row <- which(
+  fixed[, "CHROM"] == "chr1" &
+  fixed[, "POS"] == "10148"
+)
+
+# Save only chr1 and 10148 into one_locus
+one_locus <- vcf[locus_row, ]
+# extract "CN" from above
+cn <- extract.gt(one_locus, element = "CN", as.numeric = FALSE)
+
+
+head(cn[1, ])
+
+
+```
+
+```{r}
+#prepare the data
+
+# Create a new df containing the id and copy number pair
+sample_calls <- tibble(
+  vcf_sample = colnames(cn),
+  cn_pair = as.character(cn[1, ])
+)
+
+# split the whole vcf sample id and create a new column of only the identifier 
+sample_calls <- sample_calls |>
+  mutate(sample_id = sub("-ONT-.*$", "", vcf_sample))
+
+sample_calls |> select(vcf_sample, sample_id) |> head(3)
+
+
+# load lookup table for population
+panel_url <- paste0(
+  "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/release/20130502/",
+  "integrated_call_samples_v3.20130502.ALL.panel"
+)
+population_panel <- read.delim(panel_url, colClasses = "character") |>
+  transmute(panel_id = sample, population = pop)
+
+# Join panel_id, population and old df into new df
+sample_calls_with_population <- sample_calls |>
+  mutate(panel_id = sub("^GM([0-9]+)$", "NA\\1", sample_id)) |>
+  left_join(population_panel, by = "panel_id", relationship = "many-to-one")
+
+sample_calls_with_population |>
+  select(sample_id, panel_id, cn_pair, population) |>
+  head()
+
+table(matched = !is.na(sample_calls_with_population$population))
+
+
+# count the allelle copies for each population
+allele_calls <- sample_calls_with_population |>
+  mutate(copy_number = cn_pair) |>
+  separate_longer_delim(copy_number, delim = ",")
+
+allele_calls |>
+  filter(sample_id == "GM18879") |>
+  select(sample_id, population, cn_pair, copy_number)
+
+population_allele_counts <- allele_calls |>
+  filter(!is.na(population)) |>
+  filter(copy_number %in% c("5", "6")) |>
+  count(population, copy_number, name = "n_alleles")
+
+print()
+
+
+```
+
+
+```{r}
+# grab the percentages of overall and by region
+
+# Pool all called alleles, including samples without a population label.
+overall_percentages <- allele_calls |>
+  filter(copy_number %in% c("5", "6")) |>
+  count(copy_number, name = "n_alleles") |>
+  mutate(
+    total_alleles = sum(n_alleles),
+    percent = 100 * n_alleles / total_alleles
+  )
+
+print(overall_percentages)
+
+population_percentages <- population_allele_counts  |>
+  group_by(population) |>
+  mutate(
+    total_alleles = sum(n_alleles),
+    percent = 100 * n_alleles / total_alleles
+  ) |>
+  ungroup()
+
+print(population_percentages)
+
+```
+
+```{r plot-copy-number-by-population, fig.width=10, fig.height=10}
+ggplot(population_percentages, aes(x = copy_number, y = percent)) +
+  geom_col(fill = "steelblue", width = 0.7) +
+  facet_wrap(vars(population), ncol = 4) +
+  scale_x_discrete(limits = c("5", "6")) +
+  scale_y_continuous(breaks = c(0, 25, 50, 75, 100)) +
+  labs(
+    title = "Repeat copy numbers by population at chr1:10148",
+    x = "Motif copies per allele",
+    y = "Percent of called alleles"
+  ) +
+  theme_minimal()
+```
+
+
+
+```{r gbr-HW}
+gbr <- population_percentages |>
+  filter(population == "GBR")
+
+print(gbr)
+
+# Get the frequency of the five-repeat allele.
+gbr_five <- gbr |>
+  filter(copy_number == "5")
+
+p <- gbr_five$n_alleles / gbr_five$total_alleles
+q <- 1 - p
+
+print(c(p = p, q = q))
+
+# Calculate the expected proportion of each genotype.
+gbr_expected <- tibble(
+  genotype = c("5,5", "5,6", "6,6"),
+  expected_proportion = c(p^2, 2 * p * q, q^2)
+)
+
+print(gbr_expected)
+```
+
+```{r entire-dataset-HW}
+population_hw <- sample_calls_with_population |>
+  filter(!is.na(population)) |>
+  filter(cn_pair %in% c("5,5", "5,6", "6,5", "6,6")) |>
+  group_by(population) |>
+  summarise(
+    n_samples = n(),
+    observed_55 = sum(cn_pair == "5,5"),
+    observed_56 = sum(cn_pair %in% c("5,6", "6,5")),
+    observed_66 = sum(cn_pair == "6,6"),
+    .groups = "drop"
+  ) |>
+  mutate(
+    p = (2 * observed_55 + observed_56) / (2 * n_samples),
+    q = 1 - p,
+    expected_55 = n_samples * p^2,
+    expected_56 = n_samples * 2 * p * q,
+    expected_66 = n_samples * q^2
+  )
+
+print(population_hw)
+
+```
+```{r population-facets, fig.width=10, fig.height=12, echo=TRUE}
+
+genotype_comparison <- genotype_plot_data |>
+  filter(genotype %in% c("5,5", "5,6"), p > 0, q > 0) |>
+  mutate(
+    genotype_percent = 100 * genotype_count / n_samples,
+    population_label = paste0(population, " (n = ", n_samples, ")")
+  )
+
+ggplot(
+  genotype_comparison,
+  aes(x = genotype_percent, y = population_label,
+      color = type, shape = genotype, group = type)
+) +
+  geom_point(
+    position = position_dodge(width = 0.45, orientation = "y"),
+    size = 5
+  ) +
+  scale_shape_manual(values = c("5,5" = 17, "5,6" = 18)) +
+  scale_color_manual(values = c(Observed = "steelblue", Expected = "darkorange")) +
+  labs(
+    title = "Observed and expected genotype frequencies",
+    subtitle = "chr1:10148 · Populations with both repeat counts",
+    x = "Percent of samples with complete calls",
+    y = NULL,
+    color = NULL,
+    shape = "Genotype"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "top")
+
+```
+
+```{r}
+
+genotype_differences <- genotype_comparison |>
+  select(population_label, genotype, type, genotype_percent) |>
+  pivot_wider(names_from = type, values_from = genotype_percent) |>
+  mutate(difference = Observed - Expected)
+
+ggplot(genotype_differences,
+       aes(x = difference, y = population_label, shape = genotype)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_point(size = 4, color = "steelblue") +
+  scale_shape_manual(values = c("5,5" = 17, "5,6" = 18)) +
+  labs(
+    title = "How far were genotype frequencies from expected?",
+    x = "Observed − expected (percentage points)",
+    y = NULL,
+    shape = "Genotype"
+  ) +
+  theme_minimal()
+
+```

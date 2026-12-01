@@ -1,0 +1,230 @@
+---
+title: "InitialDataEexploration"
+author: "Jacob"
+date: "2026-12-01"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(vcfR)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+```
+
+
+```{r, include=FALSE}
+# load data
+
+#vcf_file <- "C:/Users/jhres/Documents/GREU/Dashnow/Data/Raw/jacob-first20krecords-1000g-ONT-477S.merged.vcf"
+#vcf <- read.vcfR( vcf_file, verbose = TRUE )
+vcf <- readRDS("C:/Users/jhres/Documents/GREU/Dashnow/Data/vcf.rds")
+
+```
+
+```{r, include=FALSE}
+# Definitions of the fields used in this VCF
+cat(grep("^##(source|INFO|FORMAT|ALT)=", vcf@meta, value = TRUE),
+    sep = "\n")
+
+
+# Variant fields, FORMAT, and the first four sample columns
+preview <- cbind(
+  vcf@fix,
+  vcf@gt[, seq_len(min(5, ncol(vcf@gt))), drop = FALSE]
+)
+
+
+write.table(head(preview, 3), sep = "\t", quote = FALSE, row.names = FALSE)
+
+```
+```{r}
+
+locus <- which(vcf@fix[, "CHROM"] == "chr1" &
+               vcf@fix[, "POS"] == "10148")
+stopifnot(length(locus) == 1L)
+
+one_locus <- vcf[locus, ]
+gt <- extract.gt(one_locus, element = "GT", as.numeric = FALSE)
+cn <- extract.gt(one_locus, element = "CN", as.numeric = FALSE)
+
+head(data.frame(sample = colnames(cn), GT = gt[1, ], CN = cn[1, ]), 8)
+
+# Split each sample's CN field, e.g. "5,5", into separate alleles.
+copies <- unlist(strsplit(na.omit(as.character(cn[1, ])), ",", fixed = TRUE))
+copies <- copies[grepl("^[0-9]+$", copies)]
+
+counts <- table(as.integer(copies))
+counts
+n <- sum(counts)
+n
+
+repeat_counts <- as.numeric(names(counts))
+p <- as.numeric(counts) / sum(counts)
+
+expected_heterozygosity <- 1 - sum(p^2)
+mean_pairwise_difference <- sum(
+  outer(p, p) * abs(outer(repeat_counts, repeat_counts, "-"))
+)
+
+c(expected_heterozygosity = expected_heterozygosity,
+  mean_pairwise_difference = mean_pairwise_difference)
+
+
+
+```
+
+
+```{r, include=FALSE}
+
+n_alleles <- sum(counts)     # 934
+n_samples <- n_alleles / 2  # 467
+
+p <- as.numeric(counts["5"]) / n_alleles
+q <- as.numeric(counts["6"]) / n_alleles
+
+P <- p^2
+Q <- 2 * p * q
+R <- q^2
+
+P_hw <- P * n_samples
+Q_hw <- Q * n_samples
+R_hw <- R * n_samples
+
+expected_counts <- c(`5,5` = P_hw, `5,6` = Q_hw, `6,6` = R_hw)
+expected_counts
+```
+
+```{r, include=FALSE}
+sample_cn <- as.character(cn[1, ])
+complete <- !is.na(sample_cn) & grepl("^[56],[56]$", sample_cn)
+genotypes <- sample_cn[complete]
+
+# Both orders represent the same copy-number genotype.
+genotypes[genotypes == "6,5"] <- "5,6"
+
+observed <- table(factor(genotypes, levels = c("5,5", "5,6", "6,6")))
+observed
+sum(observed)
+
+```
+
+```{r, echo=TRUE}
+
+
+n_complete <- sum(observed)
+
+# Each 5,5 sample contributes two five-repeat alleles.
+# Each 5,6 sample contributes one.
+p <- (2 * observed[["5,5"]] + observed[["5,6"]]) / (2 * n_complete)
+q <- 1 - p
+
+plot_data <- data.frame(
+  genotype = factor(rep(names(observed), 2), levels = names(observed)),
+  type = rep(c("Observed", "Expected"), each = length(observed)),
+  count = c(as.numeric(observed), n_complete * c(p^2, 2 * p * q, q^2))
+)
+
+ggplot(plot_data, aes(x = genotype, y = count, fill = type)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c(Observed = "steelblue", Expected = "orange")) +
+  labs(
+    title = "Observed and expected genotypes at chr1:10148",
+    x = "Motif copy-number genotype",
+    y = "Number of samples",
+    fill = NULL
+  ) +
+  theme_minimal()
+
+```
+
+
+```{r, echo=TRUE}
+
+head(colnames(cn))
+
+vcf_ids <- tibble(
+  sample_id = sub("-ONT-.*$", "", colnames(cn))
+)
+
+head(vcf_ids)
+
+
+panel_url <- paste0(
+  "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/release/20130502/",
+  "integrated_call_samples_v3.20130502.ALL.panel"
+)
+
+panel <- read.delim(panel_url, colClasses = "character")
+
+head(panel[, c("sample", "pop")])
+panel[panel$sample == "NA18879", c("sample", "pop")]
+
+sample_info <- vcf_ids |>
+  distinct(sample_id) |>
+  mutate(panel_id = sub("^GM([0-9]+)$", "NA\\1", sample_id)) |>
+  left_join(
+    panel |> transmute(panel_id = sample, population = pop),
+    by = "panel_id"
+  )
+
+head(sample_info)
+table(matched = !is.na(sample_info$population))
+
+tibble(
+  sample_id = sub("-ONT-.*$", "", colnames(cn)),
+  CN = as.character(cn[1, ])
+) |>
+  left_join(sample_info, by = "sample_id") |>
+  separate_longer_delim(CN, delim = ",") |>
+  filter(CN %in% c("5", "6")) |>
+  mutate(status = if_else(is.na(population), "Unmatched", "Matched")) |>
+  count(status, CN)
+
+```
+
+
+```{r population-facets, fig.width=10, fig.height=12, echo=TRUE}
+
+homozygote_plot_data <- genotype_plot_data |>
+  filter(genotype %in% c("5,5", "6,6")) |>
+  mutate(
+    genotype_percent = 100 * genotype_count / n_samples,
+    population_label = paste0(population, " (n = ", n_samples, ")")
+  ) |>
+  group_by(population, genotype) |>
+  filter(max(genotype_percent) - min(genotype_percent) > 1e-8) |>
+  ungroup()
+
+ggplot(
+  homozygote_plot_data,
+  aes(
+    x = genotype_percent,
+    y = population_label,
+    color = type,
+    shape = genotype,
+    group = type
+  )
+) +
+  geom_point(
+    position = position_dodge(width = 0.45, orientation = "y"),
+    size = 3
+  ) +
+  facet_wrap(vars(genotype), scales = "free_x") +
+  scale_shape_manual(values = c("5,5" = 17, "6,6" = 18)) +
+  scale_color_manual(values = c(Observed = "steelblue", Expected = "darkorange")) +
+  labs(
+    title = "Observed and expected homozygote frequencies",
+    subtitle = "chr1:10148 · Only comparisons with unequal percentages",
+    x = "Percent of samples with complete calls",
+    y = NULL,
+    color = NULL,
+    shape = "Genotype"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "top")
+
+```
